@@ -1,0 +1,46 @@
+{
+  "domain": "ective_connective",
+  "name": "ECTIVE connECTIVE",
+  "codeowners": ["@ective-ha"],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/custom-components/ective_connective",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/custom-components/ective_connective/issues",
+  "requirements": ["bleak>=0.21.1", "bleak-retry-connector>=3.5.0"],
+  "bluetooth": [
+    {
+      "local_name": "ChargePro",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000e0ff-3c17-d293-8e48-14fe2e4da212",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000af30-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    },
+    {
+      "service_uuid": "000018f0-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000ff00-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000fff0-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000ffe1-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    },
+    {
+      "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    }
+  ],
+  "version": "2.0.0"
+}

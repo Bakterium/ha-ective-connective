@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect ECTIVE Bluetooth Device",
+        "description": "Select your discovered ECTIVE Bluetooth device from the list or enter the MAC address manually.",
+        "data": {
+          "address": "Bluetooth Device / MAC Address",
+          "name": "Device Name",
+          "device_family": "Device Family",
+          "scan_interval": "Polling Interval (seconds)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "ECTIVE Bluetooth Device Discovered",
+        "description": "Do you want to add the discovered device **{name}** (`{address}`) of type `{family}` to Home Assistant?"
+      }
+    },
+    "error": {
+      "invalid_mac": "Invalid Bluetooth MAC address format (expected: AA:BB:CC:DD:EE:FF)."
+    },
+    "abort": {
+      "already_configured": "This device is already configured.",
+      "not_supported": "This Bluetooth device is not supported."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "ECTIVE Settings",
+        "data": {
+          "scan_interval": "Polling Interval (seconds)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status_charging": {
+        "name": "Charging Status",
+        "state": {
+          "no_charge": "Inactive / Not Charging",
+          "open_charge": "Solar Charging Active",
+          "mppt_charge": "MPPT Charging",
+          "equalizing_charge": "Equalizing Charge",
+          "boost_charge": "Boost Charge",
+          "float_charge": "Float Charge",
+          "current_limit": "Constant Current Limit"
+        }
+      }
+    }
+  }
+}

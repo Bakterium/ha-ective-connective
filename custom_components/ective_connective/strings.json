@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ECTIVE Bluetooth-Gerät verbinden",
+        "description": "Wähle dein entdecktes ECTIVE Bluetooth-Gerät aus der Liste oder gib die MAC-Adresse manuell ein.",
+        "data": {
+          "address": "Bluetooth-Gerät / MAC-Adresse",
+          "name": "Gerätename",
+          "device_family": "Gerätefamilie",
+          "scan_interval": "Abfrageintervall (Sekunden)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "ECTIVE Bluetooth-Gerät entdeckt",
+        "description": "Möchtest du das entdeckte Gerät **{name}** (`{address}`) vom Typ `{family}` zu Home Assistant hinzufügen?"
+      }
+    },
+    "error": {
+      "invalid_mac": "Ungültiges Format der Bluetooth-MAC-Adresse (erwartet: AA:BB:CC:DD:EE:FF)."
+    },
+    "abort": {
+      "already_configured": "Dieses Gerät ist bereits konfiguriert.",
+      "not_supported": "Dieses Bluetooth-Gerät wird nicht unterstützt."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "ECTIVE Einstellungen",
+        "data": {
+          "scan_interval": "Abfrageintervall (Sekunden)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status_charging": {
+        "name": "Ladestatus",
+        "state": {
+          "no_charge": "Nicht aktiv / Keine Ladung",
+          "open_charge": "Solar-Lademodus aktiviert",
+          "mppt_charge": "MPPT-Ladung",
+          "equalizing_charge": "Ausgleichsladung",
+          "boost_charge": "Starkladung (Boost)",
+          "float_charge": "Erhaltungsladung (Float)",
+          "current_limit": "Konstantstrom-Ladung (Strombegrenzung)"
+        }
+      }
+    }
+  }
+}
