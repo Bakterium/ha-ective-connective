@@ -29,7 +29,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: EctiveConfigEntry) -> bo
     """Set up ECTIVE connECTIVE from a config entry."""
     address: str = entry.data[CONF_ADDRESS]
     name: str = entry.data.get(CONF_NAME, "ECTIVE Device")
-    family: str = entry.data.get(CONF_DEVICE_FAMILY, "sc_pro")
+    family: str = entry.options.get(
+        CONF_DEVICE_FAMILY,
+        entry.data.get(CONF_DEVICE_FAMILY, "sc_pro"),
+    )
     slave_id: int | None = entry.data.get(CONF_SLAVE_ID)
     scan_interval: int = entry.options.get(
         CONF_SCAN_INTERVAL,

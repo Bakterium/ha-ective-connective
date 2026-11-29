@@ -297,6 +297,52 @@ class TestDeviceIdentification(unittest.TestCase):
         family = protocol.identify_device_family("ChargePro", ["ffe0"], None, {"180a": b""})
         self.assertEqual(family, protocol.DeviceFamily.SC_PRO)
 
+    def test_identify_sc_pro_variants_not_misidentified_as_lfp(self) -> None:
+        """Verify SC 40 Pro advertisements are never misidentified as LFP battery."""
+        # Full 128-bit UUID, trailing whitespace / null bytes, suffix, case variants
+        for name in (
+            "ChargePro",
+            "ChargePro ",
+            "ChargePro\x00",
+            "chargepro",
+            "ChargePro-1234",
+            "SC40PRO",
+            "SC 40 Pro",
+            "M2440N",
+        ):
+            fam = protocol.identify_device_family(
+                name, ["0000ffe0-0000-1000-8000-00805f9b34fb"]
+            )
+            self.assertEqual(
+                fam, protocol.DeviceFamily.SC_PRO, f"Failed for name={name!r}"
+            )
+
+        # SC Pro with 180a service_data before local_name arrives (MAC placeholder)
+        fam = protocol.identify_device_family(
+            "AA:BB:CC:DD:EE:FF",
+            ["0000ffe0-0000-1000-8000-00805f9b34fb"],
+            None,
+            {"0000180a-0000-1000-8000-00805f9b34fb": b"\x01\x02"},
+        )
+        self.assertEqual(fam, protocol.DeviceFamily.SC_PRO)
+
+        # Incomplete ADV_IND packet (no local_name yet / MAC placeholder only) MUST NOT match LFP
+        for mac_or_empty in (None, "", "AA:BB:CC:DD:EE:FF", "AA-BB-CC-DD-EE-FF", "HM-10"):
+            fam = protocol.identify_device_family(
+                mac_or_empty, ["0000ffe0-0000-1000-8000-00805f9b34fb"]
+            )
+            self.assertIsNone(fam, f"Should not match LFP for name={mac_or_empty!r}")
+
+    def test_identify_lc_by_manufacturer_id(self) -> None:
+        self.assertEqual(
+            protocol.identify_device_family("Unknown", [], {0x0310: b"\x01"}),
+            protocol.DeviceFamily.LC,
+        )
+        self.assertEqual(
+            protocol.identify_device_family("Unknown", [], {0x0302: b"\x01"}),
+            protocol.DeviceFamily.LC,
+        )
+
     def test_identify_dsc_pro(self) -> None:
         family = protocol.identify_device_family("DSC40PRO", ["ffe0"])
         self.assertEqual(family, protocol.DeviceFamily.DSC_PRO)

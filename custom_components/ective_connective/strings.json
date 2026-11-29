@@ -13,7 +13,11 @@
       },
       "bluetooth_confirm": {
         "title": "ECTIVE Bluetooth-Gerät entdeckt",
-        "description": "Möchtest du das entdeckte Gerät **{name}** (`{address}`) vom Typ `{family}` zu Home Assistant hinzufügen?"
+        "description": "Möchtest du das entdeckte Gerät **{name}** (`{address}`) als **{family}** zu Home Assistant hinzufügen? Falls der Gerätetyp nicht stimmt, kannst du ihn hier direkt korrigieren.",
+        "data": {
+          "device_family": "Gerätefamilie",
+          "scan_interval": "Abfrageintervall (Sekunden)"
+        }
       }
     },
     "error": {
@@ -29,6 +33,7 @@
       "init": {
         "title": "ECTIVE Einstellungen",
         "data": {
+          "device_family": "Gerätefamilie",
           "scan_interval": "Abfrageintervall (Sekunden)"
         }
       }

@@ -105,6 +105,7 @@ from .protocols import (
     build_write_single_setting_request,
     extract_bmx_slave_address,
     extract_modbus_frames,
+    extract_modbus_stream_frames,
     identify_device_family,
     parse_bmx_live_data,
     parse_bmx_settings,
@@ -474,7 +475,11 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
         self._clear_queue()
         self._rx_buffer.clear()
 
-        await client.write_gatt_char(self._write_char, request, response=False)
+        use_response = (
+            "write" in self._write_char.properties
+            and "write-without-response" not in self._write_char.properties
+        )
+        await client.write_gatt_char(self._write_char, request, response=use_response)
 
         end_time = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < end_time:
@@ -489,11 +494,15 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
                 if request[0] == 0xDD and packet.startswith(b"\xDD"):
                     return packet
 
-                frames, self._rx_buffer = extract_modbus_frames(self._rx_buffer)
+                frames = extract_modbus_stream_frames(
+                    self._rx_buffer, expected_slave_id=request[0]
+                )
                 if frames:
                     return frames[0]
             except asyncio.TimeoutError:
-                frames, self._rx_buffer = extract_modbus_frames(self._rx_buffer)
+                frames = extract_modbus_stream_frames(
+                    self._rx_buffer, expected_slave_id=request[0]
+                )
                 if frames:
                     return frames[0]
 

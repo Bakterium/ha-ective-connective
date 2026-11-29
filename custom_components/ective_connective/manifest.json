@@ -10,7 +10,11 @@
   "requirements": ["bleak>=0.21.1", "bleak-retry-connector>=3.5.0"],
   "bluetooth": [
     {
-      "local_name": "ChargePro",
+      "local_name": "ChargePro*",
+      "connectable": true
+    },
+    {
+      "service_data_uuid": "0000180a-0000-1000-8000-00805f9b34fb",
       "connectable": true
     },
     {
@@ -40,7 +44,15 @@
     {
       "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb",
       "connectable": true
+    },
+    {
+      "manufacturer_id": 784,
+      "connectable": true
+    },
+    {
+      "manufacturer_id": 770,
+      "connectable": true
     }
   ],
-  "version": "2.0.0"
+  "version": "2.0.1"
 }

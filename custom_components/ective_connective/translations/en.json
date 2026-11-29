@@ -13,7 +13,11 @@
       },
       "bluetooth_confirm": {
         "title": "ECTIVE Bluetooth Device Discovered",
-        "description": "Do you want to add the discovered device **{name}** (`{address}`) of type `{family}` to Home Assistant?"
+        "description": "Do you want to add the discovered device **{name}** (`{address}`) as **{family}** to Home Assistant? You can change the device family below if needed.",
+        "data": {
+          "device_family": "Device Family",
+          "scan_interval": "Polling Interval (seconds)"
+        }
       }
     },
     "error": {
@@ -29,6 +33,7 @@
       "init": {
         "title": "ECTIVE Settings",
         "data": {
+          "device_family": "Device Family",
           "scan_interval": "Polling Interval (seconds)"
         }
       }

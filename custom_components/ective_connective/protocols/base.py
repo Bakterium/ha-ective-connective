@@ -147,7 +147,15 @@ def extract_modbus_frames(
 
 
 _BMX_NAME_REGEX = re.compile(r"^\d{2}-\d{2}-\d{2}-\d{3}$")
+_MAC_NAME_REGEX = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 _ECTIVE_MANUFACTURER_BYTES = b"ECTIVE"
+_LC_LITHIUM_MFG_ID = 0x0310  # 784 in libapp.so Bluetooth._isLcBatteryDevice
+_LC_SODIUM_MFG_ID = 0x0302   # 770 in libapp.so Bluetooth._isLcBatteryDevice
+
+
+def _is_mac_placeholder(name: str) -> bool:
+    """Return True if BLE name is empty or just a MAC address placeholder."""
+    return not name or bool(_MAC_NAME_REGEX.match(name))
 
 
 def identify_device_family(
@@ -157,9 +165,13 @@ def identify_device_family(
     service_data: dict[str, bytes] | None = None,
 ) -> DeviceFamily | None:
     """Identify ECTIVE device family based on connECTIVE BLE discovery logic."""
-    name_str = (name or "").strip()
+    name_str = (name or "").replace("\x00", "").strip()
+    name_lower = name_str.lower()
+    name_upper = name_str.upper()
+    name_compact = re.sub(r"[\s_-]+", "", name_upper)
     norm_uuids = [u.lower() for u in service_uuids]
     first_uuid = norm_uuids[0] if norm_uuids else ""
+    norm_service_data = [k.lower() for k in (service_data or {})]
 
     # 1. BMX: Name matches 00-00-00-000 AND (service == af30 or contains af30/ffe0)
     if _BMX_NAME_REGEX.match(name_str) and (
@@ -169,63 +181,93 @@ def identify_device_family(
     ):
         return DeviceFamily.BMX
 
-    # 2. Charge Classic: serviceUuids.first == '18f0'
-    if "18f0" in first_uuid:
+    # 2. Charge Classic: serviceUuids contains '18f0'
+    if "18f0" in first_uuid or any("18f0" in u for u in norm_uuids):
         return DeviceFamily.CHARGE
 
-    # Check manufacturer data for ECTIVE markers
+    # Check manufacturer data for ECTIVE markers & LC manufacturer IDs
     mfg_bytes = b""
+    mfg_ids = set(manufacturer_data.keys()) if manufacturer_data else set()
     if manufacturer_data:
         for val in manufacturer_data.values():
             if _ECTIVE_MANUFACTURER_BYTES in val:
                 mfg_bytes = val
                 break
 
+    has_fff0_or_ffe1 = (
+        any("fff0" in u or "ffe1" in u for u in norm_uuids)
+        or any("ffe1" in k for k in norm_service_data)
+    )
+
     # 3. SBB Pro: service 'ffe1' / 'fff0' AND mfg contains ECTIVE with subtype 0x02
-    if ("ffe1" in first_uuid or "fff0" in first_uuid or any("fff0" in u for u in norm_uuids)) and (
-        b"\x02" in mfg_bytes or "sbb" in name_str.lower()
+    if has_fff0_or_ffe1 and (
+        (_ECTIVE_MANUFACTURER_BYTES in mfg_bytes and (b"\x00\x02" in mfg_bytes or b"\x02" in mfg_bytes))
+        or "sbb" in name_lower
     ):
         return DeviceFamily.SBB_PRO
 
     # 4. SBC 50: service 'ffe1' / 'fff0' AND mfg contains ECTIVE with subtype 0x07 (or 'sbc' in name)
-    if ("ffe1" in first_uuid or "fff0" in first_uuid or any("fff0" in u for u in norm_uuids)) and (
-        b"\x07" in mfg_bytes or "sbc" in name_str.lower()
+    if has_fff0_or_ffe1 and (
+        (_ECTIVE_MANUFACTURER_BYTES in mfg_bytes and (b"\x00\x07" in mfg_bytes or b"\x07" in mfg_bytes))
+        or "sbc" in name_lower
     ):
         return DeviceFamily.SBC
 
-    # 5. LC / Sodium Battery: service contains 'ffe1' or name contains LC / Sodium
-    if any("ffe1" in u for u in norm_uuids) and (
-        any(k in name_str.upper() for k in ["LC", "LT", "SLIM", "SODIUM"])
+    # 5. LC / Sodium Battery: manufacturer ID 0x0310 / 0x0302 or ffe1 + LC/LT/Slim/Sodium name
+    if (_LC_LITHIUM_MFG_ID in mfg_ids or _LC_SODIUM_MFG_ID in mfg_ids) or (
+        any("ffe1" in u for u in norm_uuids)
+        and any(k in name_upper for k in ["LC", "LT", "SLIM", "SODIUM"])
     ):
         return DeviceFamily.LC
 
     # 6. Inverter Pro (CSI / SI / PA Pro): service 0000e0ff-3c17-d293-8e48-14fe2e4da212
     if any("0000e0ff-3c17-d293-8e48-14fe2e4da212" in u for u in norm_uuids) or (
-        any(k in name_str.upper() for k in ["CSI", "PA PRO", "SI PRO", "INVERTER"])
+        any(k in name_upper for k in ["CSI", "PA PRO", "SI PRO", "INVERTER"])
     ):
         return DeviceFamily.INVERTER_PRO
 
     # 7. JBD Lithium Battery: service ff00
-    if "ff00" in first_uuid or any("ff00" in u for u in norm_uuids) or "jbd" in name_str.lower():
+    if "ff00" in first_uuid or any("ff00" in u for u in norm_uuids) or "jbd" in name_lower:
         return DeviceFamily.JBD
 
-    # 8. SC Pro MPPT: name == 'ChargePro' AND (service == 'ffe0' or serviceData has '180a')
-    if name_str == "ChargePro" and (
-        "ffe0" in first_uuid
-        or any("ffe0" in u for u in norm_uuids)
-        or (service_data and any("180a" in k.lower() for k in service_data))
+    # 8. DSC Pro MPPT (check BEFORE SC Pro so 'DSC40' doesn't match 'SC40')
+    if any(k in name_compact for k in ["DSC", "DUOCHARGE"]):
+        return DeviceFamily.DSC_PRO
+
+    # 9. SC Pro MPPT: name contains 'ChargePro' / model alias, OR serviceData has '180a'
+    has_ffe0 = "ffe0" in first_uuid or any("ffe0" in u for u in norm_uuids)
+    has_180a = any("180a" in k for k in norm_service_data)
+    if (
+        "CHARGEPRO" in name_compact
+        or any(
+            k in name_compact
+            for k in [
+                "SC20",
+                "SC30",
+                "SC40",
+                "SC60",
+                "SCPRO",
+                "M2420",
+                "M2430",
+                "M2440",
+                "M4860",
+                "MPPT",
+            ]
+        )
+        or has_180a
     ):
         return DeviceFamily.SC_PRO
 
-    # 9. DSC Pro MPPT: name contains DSC or dual battery
-    if any(k in name_str.upper() for k in ["DSC", "DSCPRO", "DSC20", "DSC30", "DSC40", "DSC60"]):
-        return DeviceFamily.DSC_PRO
-
-    # 10. LFP Battery: service 'ffe0' (and not ChargePro)
-    if "ffe0" in first_uuid or any("ffe0" in u for u in norm_uuids):
-        if "LFP" in name_str.upper() or "BATTERY" in name_str.upper():
-            return DeviceFamily.LFP
-        if "charge" not in name_str.lower():
+    # 10. LFP Battery: service 'ffe0', ONLY with a real battery-like local name
+    # (Never match unnamed / MAC-only ADV_IND packets before SCAN_RSP arrives,
+    #  otherwise SC 40 Pro / generic ffe0 devices get misidentified as LFP!)
+    if has_ffe0 and not _is_mac_placeholder(name_str):
+        if "charge" in name_lower or "solar" in name_lower:
+            return None
+        if any(
+            k in name_upper
+            for k in ["LFP", "LIFEPO", "BATTERY", "BAT", "AKKU", "ECTIVE", "12V", "24V", "AH"]
+        ):
             return DeviceFamily.LFP
 
     return None

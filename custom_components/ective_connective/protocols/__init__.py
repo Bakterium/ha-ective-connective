@@ -151,6 +151,7 @@ __all__ = [
     "verify_jbd_checksum",
     "calc_sum_checksum",
     "extract_modbus_frames",
+    "extract_modbus_stream_frames",
     # SC Pro
     "ScProLiveData",
     "ScProDeviceSettings",
