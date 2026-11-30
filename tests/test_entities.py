@@ -42,6 +42,8 @@ sys.modules["bleak.backends.characteristic"].BleakGATTCharacteristic = object
 sys.modules["bleak.backends.device"].BLEDevice = object
 sys.modules["bleak.exc"].BleakError = Exception
 sys.modules["bleak_retry_connector"].establish_connection = lambda *args, **kwargs: None
+sys.modules["bleak_retry_connector"].BleakClientWithServiceCache = object
+sys.modules["bleak_retry_connector"].close_stale_connections_by_address = lambda addr: None
 sys.modules["homeassistant.helpers.device_registry"].CONNECTION_BLUETOOTH = "bluetooth"
 sys.modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
 

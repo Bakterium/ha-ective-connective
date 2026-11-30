@@ -14,6 +14,17 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection
 
+try:
+    from bleak_retry_connector import BleakClientWithServiceCache
+except ImportError:  # pragma: no cover - fallback for mocks/older bleak-retry-connector
+    BleakClientWithServiceCache = BleakClient
+
+try:
+    from bleak_retry_connector import close_stale_connections_by_address
+except ImportError:  # pragma: no cover
+    async def close_stale_connections_by_address(address: str) -> None:
+        """No-op fallback when helper is unavailable."""
+
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -132,6 +143,9 @@ _LOGGER = logging.getLogger(__name__)
 
 SETTINGS_REFRESH_CYCLES = 10
 RESPONSE_TIMEOUT_SECONDS = 7.0
+POLL_OPERATION_TIMEOUT_SECONDS = 35.0
+WRITE_OPERATION_TIMEOUT_SECONDS = 25.0
+DISCONNECT_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass
@@ -183,7 +197,9 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
         self._write_char: BleakGATTCharacteristic | None = None
         self._rx_buffer = bytearray()
         self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._disconnected_event = asyncio.Event()
         self._poll_count = 0
+        self._consecutive_failures = 0
         self._state = EctiveData(family=self.family)
 
     @property
@@ -278,6 +294,28 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
         self._notify_char = matched_notify or notify_candidates[0]
         self._write_char = matched_write or (write_candidates[0] if write_candidates else self._notify_char)
 
+    async def _safe_disconnect(self, client: BleakClient | None) -> None:
+        """Stop notifications and disconnect with strict timeouts so cleanup never hangs."""
+        if client is None:
+            return
+        if client.is_connected:
+            if self._notify_char is not None:
+                try:
+                    async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                        await client.stop_notify(self._notify_char)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("%s stop_notify failed during cleanup", self.address)
+            try:
+                async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                    await client.disconnect()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("%s disconnect failed during cleanup", self.address)
+
+    async def async_shutdown(self) -> None:
+        """Clean up active BLE client on integration unload."""
+        await self._safe_disconnect(self._client)
+        self._client = None
+
     async def _async_update_data(self) -> EctiveData:
         """Fetch latest telemetry and settings over Bluetooth."""
         async with self._lock:
@@ -287,191 +325,255 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
             if ble_device is None:
                 raise UpdateFailed(f"Device {self.address} not found in BLE range")
 
-            client = await establish_connection(
-                BleakClient,
-                ble_device,
-                name=f"{DOMAIN}_{self.address}",
-                disconnected_callback=self._on_disconnected,
-                max_attempts=3,
-            )
-            self._client = client
+            if self._consecutive_failures > 0:
+                try:
+                    async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                        await close_stale_connections_by_address(self.address)
+                except Exception:  # noqa: BLE001
+                    pass
 
+            self._disconnected_event.clear()
+            client: BleakClient | None = None
             try:
-                await self._resolve_characteristics(client)
-                await client.start_notify(self._notify_char, self._handle_notification)
-                await self._poll_device(client)
-            except (BleakError, asyncio.TimeoutError) as err:
-                raise UpdateFailed(f"Error communicating with {self.address}: {err}") from err
+                async with asyncio.timeout(POLL_OPERATION_TIMEOUT_SECONDS):
+                    client = await establish_connection(
+                        BleakClientWithServiceCache,
+                        ble_device,
+                        name=f"{DOMAIN}_{self.address}",
+                        disconnected_callback=self._on_disconnected,
+                        max_attempts=3,
+                    )
+                    self._client = client
+
+                    await self._resolve_characteristics(client)
+                    await client.start_notify(self._notify_char, self._handle_notification)
+                    await asyncio.sleep(0.15)
+                    live_updated = await self._poll_device(client)
+            except UpdateFailed:
+                self._consecutive_failures += 1
+                raise
+            except (BleakError, TimeoutError, EOFError, OSError) as err:
+                self._consecutive_failures += 1
+                try:
+                    async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                        await close_stale_connections_by_address(self.address)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise UpdateFailed(
+                    f"Error communicating with {self.address}: {err}"
+                ) from err
             finally:
-                if client.is_connected:
-                    try:
-                        if self._notify_char:
-                            await client.stop_notify(self._notify_char)
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                await self._safe_disconnect(client)
                 self._client = None
 
+            if not live_updated:
+                self._consecutive_failures += 1
+                raise UpdateFailed(
+                    f"No valid telemetry response received from {self.address}"
+                )
+
+            self._consecutive_failures = 0
             self._poll_count += 1
             return self._state
 
-    async def _poll_device(self, client: BleakClient) -> None:
-        """Send protocol-specific poll requests and process responses."""
+    async def _poll_device(self, client: BleakClient) -> bool:
+        """Send protocol-specific poll requests and return True if live data was updated."""
         fam = self.family
 
         if fam == DeviceFamily.SC_PRO:
-            await self._poll_sc_pro(client)
-        elif fam == DeviceFamily.DSC_PRO:
-            await self._poll_dsc_pro(client)
-        elif fam == DeviceFamily.INVERTER_PRO:
-            await self._poll_inverter_pro(client)
-        elif fam == DeviceFamily.BMX:
-            await self._poll_bmx(client)
-        elif fam == DeviceFamily.SBB_PRO:
-            await self._poll_sbb_pro(client)
-        elif fam == DeviceFamily.SBC:
-            await self._poll_sbc(client)
-        elif fam == DeviceFamily.CHARGE:
-            await self._poll_charge_classic(client)
-        elif fam == DeviceFamily.JBD:
-            await self._poll_jbd(client)
-        elif fam == DeviceFamily.LC:
-            await self._poll_lc(client)
-        elif fam == DeviceFamily.LFP:
-            await self._poll_lfp(client)
+            return await self._poll_sc_pro(client)
+        if fam == DeviceFamily.DSC_PRO:
+            return await self._poll_dsc_pro(client)
+        if fam == DeviceFamily.INVERTER_PRO:
+            return await self._poll_inverter_pro(client)
+        if fam == DeviceFamily.BMX:
+            return await self._poll_bmx(client)
+        if fam == DeviceFamily.SBB_PRO:
+            return await self._poll_sbb_pro(client)
+        if fam == DeviceFamily.SBC:
+            return await self._poll_sbc(client)
+        if fam == DeviceFamily.CHARGE:
+            return await self._poll_charge_classic(client)
+        if fam == DeviceFamily.JBD:
+            return await self._poll_jbd(client)
+        if fam == DeviceFamily.LC:
+            return await self._poll_lc(client)
+        if fam == DeviceFamily.LFP:
+            return await self._poll_lfp(client)
+        return False
 
-    async def _poll_sc_pro(self, client: BleakClient) -> None:
+    async def _poll_sc_pro(self, client: BleakClient) -> bool:
         """Poll SC Pro MPPT controller."""
+        updated = False
         if self._state.system_info is None:
             info_frame = await self._send_and_await_frame(client, REQUEST_SYSTEM_INFO)
             if info_frame:
                 self._state.system_info = parse_system_info(info_frame)
+            await asyncio.sleep(0.05)
 
         live_frame = await self._send_and_await_frame(client, REQUEST_LIVE_DATA)
         if live_frame:
             live = parse_live_data(live_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_BASIC_SETTINGS)
             if set_frame:
                 settings = parse_device_settings(set_frame)
                 if settings:
                     self._state.settings = settings
+        return updated
 
-    async def _poll_dsc_pro(self, client: BleakClient) -> None:
+    async def _poll_dsc_pro(self, client: BleakClient) -> bool:
         """Poll DSC Pro Dual Battery MPPT controller."""
+        updated = False
         main_frame = await self._send_and_await_frame(client, REQUEST_DSC_LIVE_MAIN)
+        await asyncio.sleep(0.05)
         start_frame = await self._send_and_await_frame(client, REQUEST_DSC_LIVE_START)
         if main_frame:
             live = parse_dsc_live_data(main_frame, start_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_DSC_SETTINGS)
             if set_frame:
                 self._state.settings = parse_dsc_device_settings(set_frame)
+        return updated
 
-    async def _poll_inverter_pro(self, client: BleakClient) -> None:
+    async def _poll_inverter_pro(self, client: BleakClient) -> bool:
         """Poll CSI / SI / PA Pro Inverter."""
+        updated = False
         live_frame = await self._send_and_await_frame(client, REQUEST_INVERTER_LIVE)
         if live_frame:
             live = parse_inverter_live_data(live_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_INVERTER_SETTINGS)
             if set_frame:
                 self._state.settings = parse_inverter_settings(set_frame)
+        return updated
 
-    async def _poll_bmx(self, client: BleakClient) -> None:
+    async def _poll_bmx(self, client: BleakClient) -> bool:
         """Poll BMX Battery Monitor."""
+        updated = False
         live_req = build_bmx_live_request(self.slave_id)
         live_frame = await self._send_and_await_frame(client, live_req)
         if live_frame:
             live = parse_bmx_live_data(live_frame, self.slave_id)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_req = build_bmx_settings_request(self.slave_id)
             set_frame = await self._send_and_await_frame(client, set_req)
             if set_frame:
                 self._state.settings = parse_bmx_settings(set_frame, self.slave_id)
+        return updated
 
-    async def _poll_sbb_pro(self, client: BleakClient) -> None:
+    async def _poll_sbb_pro(self, client: BleakClient) -> bool:
         """Poll SBB Pro B2B Booster."""
+        updated = False
         live_frame = await self._send_and_await_frame(client, REQUEST_SBB_LIVE)
         if live_frame:
             live = parse_sbb_live_data(live_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_SBB_SETTINGS)
             if set_frame:
                 self._state.settings = parse_sbb_settings(set_frame)
+        return updated
 
-    async def _poll_sbc(self, client: BleakClient) -> None:
+    async def _poll_sbc(self, client: BleakClient) -> bool:
         """Poll SBC 50 Triple Charger."""
+        updated = False
         live_frame = await self._send_and_await_frame(client, REQUEST_SBC_LIVE)
         if live_frame:
             live = parse_sbc_live_data(live_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_SBC_SETTINGS)
             if set_frame:
                 self._state.settings = parse_sbc_settings(set_frame)
+        return updated
 
-    async def _poll_charge_classic(self, client: BleakClient) -> None:
+    async def _poll_charge_classic(self, client: BleakClient) -> bool:
         """Poll Classic SC/DSC/BB controller."""
         live_frame = await self._send_and_await_frame(client, bytes([0xFF, 0xD1, 0x01, 0xD2]))
         if live_frame:
             live = parse_charge_live_data(live_frame)
             if live:
                 self._state.live = live
+                return True
+        return False
 
-    async def _poll_jbd(self, client: BleakClient) -> None:
+    async def _poll_jbd(self, client: BleakClient) -> bool:
         """Poll JBD BMS Battery."""
         basic_frame = await self._send_and_await_frame(client, REQUEST_JBD_BASIC_INFO)
+        await asyncio.sleep(0.05)
         cell_frame = await self._send_and_await_frame(client, REQUEST_JBD_CELL_VOLTAGES)
         if basic_frame:
             live = assemble_jbd_live_data(basic_frame, cell_frame)
             if live:
                 self._state.live = live
+                return True
+        return False
 
-    async def _poll_lc(self, client: BleakClient) -> None:
+    async def _poll_lc(self, client: BleakClient) -> bool:
         """Poll LC Lithium/Sodium Battery."""
+        updated = False
         live_frame = await self._send_and_await_frame(client, REQUEST_LC_LIVE)
         if live_frame:
             live = parse_lc_live_data(live_frame)
             if live:
                 self._state.live = live
+                updated = True
 
         if self._state.settings is None or self._poll_count % SETTINGS_REFRESH_CYCLES == 0:
+            await asyncio.sleep(0.05)
             set_frame = await self._send_and_await_frame(client, REQUEST_LC_SETTINGS)
             if set_frame:
                 self._state.settings = parse_lc_settings(set_frame)
+        return updated
 
-    async def _poll_lfp(self, client: BleakClient) -> None:
+    async def _poll_lfp(self, client: BleakClient) -> bool:
         """Poll LFP Battery."""
         try:
             packet = await asyncio.wait_for(self._frame_queue.get(), timeout=3.0)
             live = parse_lfp_live_data(packet)
             if live:
                 self._state.live = live
-        except asyncio.TimeoutError:
+                return True
+        except TimeoutError:
             pass
+        return False
 
     async def _send_and_await_frame(
         self, client: BleakClient, request: bytes, timeout: float = RESPONSE_TIMEOUT_SECONDS
     ) -> bytes | None:
         """Send a request frame and collect stream until a complete frame is reassembled."""
+        if self._disconnected_event.is_set() or not client.is_connected:
+            raise BleakError(f"Device {self.address} disconnected before request")
+
         self._clear_queue()
         self._rx_buffer.clear()
 
@@ -483,28 +585,48 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
 
         end_time = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < end_time:
+            if self._disconnected_event.is_set() or not client.is_connected:
+                raise BleakError(f"Device {self.address} disconnected while awaiting response")
+
             remaining = end_time - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
+
+            get_task = asyncio.create_task(self._frame_queue.get())
+            disc_task = asyncio.create_task(self._disconnected_event.wait())
             try:
-                packet = await asyncio.wait_for(self._frame_queue.get(), timeout=min(remaining, 1.5))
-                # For non-Modbus protocols (Charge Classic / JBD), frame might be in packet directly
-                if request[0] == 0xFF and packet.startswith(b"\xFF"):
-                    return packet
-                if request[0] == 0xDD and packet.startswith(b"\xDD"):
-                    return packet
+                done, pending = await asyncio.wait(
+                    {get_task, disc_task},
+                    timeout=min(remaining, 1.5),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+                if disc_task in done:
+                    raise BleakError(f"Device {self.address} disconnected during response")
+
+                if get_task in done:
+                    packet = get_task.result()
+                    # For non-Modbus protocols (Charge Classic / JBD), frame might be in packet directly
+                    if request[0] == 0xFF and packet.startswith(b"\xFF"):
+                        return packet
+                    if request[0] == 0xDD and packet.startswith(b"\xDD"):
+                        return packet
 
                 frames = extract_modbus_stream_frames(
                     self._rx_buffer, expected_slave_id=request[0]
                 )
                 if frames:
                     return frames[0]
-            except asyncio.TimeoutError:
-                frames = extract_modbus_stream_frames(
-                    self._rx_buffer, expected_slave_id=request[0]
-                )
-                if frames:
-                    return frames[0]
+            except asyncio.CancelledError:
+                get_task.cancel()
+                disc_task.cancel()
+                raise
 
         return None
 
@@ -519,9 +641,14 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
     def _on_disconnected(self, client: BleakClient) -> None:
         """Handle BLE disconnection."""
         _LOGGER.debug("%s disconnected", self.address)
+        self._disconnected_event.set()
 
     async def async_write_frame(self, write_frame: bytes) -> bool:
-        """Send a write frame to modify a setting or toggle a control."""
+        """Send a write frame to modify a setting or toggle a control.
+
+        Enables notifications before writing (matching connECTIVE ScProProtocol.updateSettings),
+        waits for the device ACK / Modbus exception, releases the BLE lock, and then triggers a refresh.
+        """
         async with self._lock:
             ble_device = bluetooth.async_ble_device_from_address(
                 self.hass, self.address, connectable=True
@@ -529,25 +656,65 @@ class EctiveCoordinator(DataUpdateCoordinator[EctiveData]):
             if ble_device is None:
                 raise HomeAssistantError(f"Device {self.address} not in range")
 
-            client = await establish_connection(
-                BleakClient,
-                ble_device,
-                name=f"{DOMAIN}_{self.address}",
-                max_attempts=3,
-            )
+            self._disconnected_event.clear()
+            client: BleakClient | None = None
+            ack_frame: bytes | None = None
             try:
-                await self._resolve_characteristics(client)
-                response = (
-                    "write" in self._write_char.properties
-                    and "write-without-response" not in self._write_char.properties
-                )
-                await client.write_gatt_char(self._write_char, write_frame, response=response)
+                async with asyncio.timeout(WRITE_OPERATION_TIMEOUT_SECONDS):
+                    client = await establish_connection(
+                        BleakClientWithServiceCache,
+                        ble_device,
+                        name=f"{DOMAIN}_{self.address}",
+                        disconnected_callback=self._on_disconnected,
+                        max_attempts=3,
+                    )
+                    self._client = client
+                    await self._resolve_characteristics(client)
+                    await client.start_notify(self._notify_char, self._handle_notification)
+                    # SC Pro / DSC Pro BLE UART needs a settle pause after enabling notify
+                    await asyncio.sleep(
+                        0.5 if self.family in (DeviceFamily.SC_PRO, DeviceFamily.DSC_PRO) else 0.2
+                    )
+                    ack_frame = await self._send_and_await_frame(
+                        client, write_frame, timeout=4.0
+                    )
+            except (BleakError, TimeoutError, EOFError, OSError) as err:
+                try:
+                    async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                        await close_stale_connections_by_address(self.address)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise HomeAssistantError(
+                    f"Fehler beim Schreiben an {self.address}: {err}"
+                ) from err
             finally:
-                if client.is_connected:
-                    await client.disconnect()
+                await self._safe_disconnect(client)
+                self._client = None
 
-            await self.async_request_refresh()
-            return True
+            # Check for Modbus exception response (e.g. 0x90 for FC 0x10, 0x86 for FC 0x06)
+            if ack_frame and len(ack_frame) >= 3 and ack_frame[1] in (0x86, 0x90):
+                exc_code = ack_frame[2]
+                raise HomeAssistantError(
+                    f"Gerät {self.address} hat die Änderung abgelehnt "
+                    f"(Modbus-Fehlercode 0x{exc_code:02X}). "
+                    "Hinweis bei SC/DSC Pro: Spannungen lassen sich meist nur ändern, "
+                    "wenn der Batterietyp auf 'PRO (User)' steht und die Spannungsgrenzen "
+                    "(z. B. Float <= Boost) eingehalten werden."
+                )
+
+            if ack_frame is None:
+                _LOGGER.warning(
+                    "%s: keine Bestätigung auf Schreibbefehl (%s) erhalten",
+                    self.address,
+                    write_frame.hex(" "),
+                )
+
+            # Force settings re-read on the upcoming refresh
+            self._state.settings = None
+
+        # IMPORTANT: Refresh MUST run OUTSIDE `async with self._lock:` to avoid deadlock!
+        await self.async_request_refresh()
+        return True
 
     async def async_write_setting(
         self, register: int, value: float | int, factor: int | None = None

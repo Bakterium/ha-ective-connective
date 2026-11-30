@@ -85,16 +85,25 @@ def calc_sum_checksum(data: bytes | bytearray) -> int:
 def extract_modbus_frames(
     buffer: bytearray, expected_slave_id: int | None = None
 ) -> list[bytes]:
-    """Scan byte stream buffer for valid Modbus RTU frames."""
+    """Scan byte stream buffer for valid Modbus RTU frames.
+
+    Preserves incomplete trailing frames across chunked BLE MTU notifications.
+    """
     frames: list[bytes] = []
+
+    # Prevent unbounded growth on corrupted streams
+    if len(buffer) > 512:
+        del buffer[:-256]
+
     i = 0
-    while i < len(buffer):
+    buf_len = len(buffer)
+    while i < buf_len:
         if expected_slave_id is not None and buffer[i] != expected_slave_id:
             i += 1
             continue
 
-        slave_id = buffer[i]
-        if i + 2 >= len(buffer):
+        if i + 3 > buf_len:
+            # Wait for more bytes to inspect header
             break
 
         fc = buffer[i + 1]
@@ -102,47 +111,43 @@ def extract_modbus_frames(
         # Read Holding Registers Response (FC 0x03)
         if fc == 0x03:
             byte_count = buffer[i + 2]
-            frame_len = 3 + byte_count + 2
-            if i + frame_len <= len(buffer):
+            if 0 < byte_count <= 250:
+                frame_len = 3 + byte_count + 2
+                if i + frame_len > buf_len:
+                    # Incomplete frame at end of stream: wait for remaining BLE chunks
+                    break
                 candidate = bytes(buffer[i : i + frame_len])
                 if verify_modbus_crc(candidate):
                     frames.append(candidate)
                     i += frame_len
                     continue
 
-        # Write Multiple Registers Response (FC 0x10)
-        elif fc == 0x10:
+        # Write Multiple Registers (FC 0x10) / Write Single Register (FC 0x06) Response
+        elif fc in (0x10, 0x06):
             frame_len = 8
-            if i + frame_len <= len(buffer):
-                candidate = bytes(buffer[i : i + frame_len])
-                if verify_modbus_crc(candidate):
-                    frames.append(candidate)
-                    i += frame_len
-                    continue
-
-        # Write Single Register Response (FC 0x06)
-        elif fc == 0x06:
-            frame_len = 8
-            if i + frame_len <= len(buffer):
-                candidate = bytes(buffer[i : i + frame_len])
-                if verify_modbus_crc(candidate):
-                    frames.append(candidate)
-                    i += frame_len
-                    continue
+            if i + frame_len > buf_len:
+                break
+            candidate = bytes(buffer[i : i + frame_len])
+            if verify_modbus_crc(candidate):
+                frames.append(candidate)
+                i += frame_len
+                continue
 
         # Exception response
         elif fc in (0x83, 0x90, 0x86):
             frame_len = 5
-            if i + frame_len <= len(buffer):
-                candidate = bytes(buffer[i : i + frame_len])
-                if verify_modbus_crc(candidate):
-                    frames.append(candidate)
-                    i += frame_len
-                    continue
+            if i + frame_len > buf_len:
+                break
+            candidate = bytes(buffer[i : i + frame_len])
+            if verify_modbus_crc(candidate):
+                frames.append(candidate)
+                i += frame_len
+                continue
 
         i += 1
 
-    del buffer[:i]
+    if i > 0:
+        del buffer[:i]
     return frames
 
 

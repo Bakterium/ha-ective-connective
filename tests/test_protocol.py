@@ -289,6 +289,36 @@ class TestScProProtocol(unittest.TestCase):
         self.assertEqual(extracted[0], info_frame)
         self.assertEqual(bytes(buf), b"\x01\x03")
 
+    def test_extract_modbus_stream_frames_preserves_chunked_20b_packets(self) -> None:
+        """Verify base.extract_modbus_frames (used by coordinator) preserves 20-byte BLE MTU chunks."""
+        # 59-byte SC 40 Pro live data frame (slave 0x01, FC 0x03, 54 payload bytes)
+        live_frame = protocol.append_crc16(bytes([0x01, 0x03, 54]) + bytes(range(54)))
+        self.assertEqual(len(live_frame), 59)
+
+        buf = bytearray()
+        extracted: list[bytes] = []
+        # Feed 20-byte BLE MTU chunks (20, 20, 19)
+        for i in range(0, len(live_frame), 20):
+            buf.extend(live_frame[i : i + 20])
+            extracted.extend(
+                protocol.extract_modbus_stream_frames(buf, expected_slave_id=0x01)
+            )
+
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0], live_frame)
+        self.assertEqual(len(buf), 0)
+
+        # Also verify non-0x01 slave ID (e.g. Inverter Pro 0xF7) split across chunks
+        inv_frame = protocol.append_modbus_crc(bytes([0xF7, 0x03, 20]) + bytes(20))
+        buf2 = bytearray(b"\x00\xff")
+        extracted2: list[bytes] = []
+        for i in range(0, len(inv_frame), 10):
+            buf2.extend(inv_frame[i : i + 10])
+            extracted2.extend(
+                protocol.extract_modbus_stream_frames(buf2, expected_slave_id=0xF7)
+            )
+        self.assertEqual(extracted2, [inv_frame])
+
 
 class TestDeviceIdentification(unittest.TestCase):
     """Test automatic device family identification from BLE advertisement characteristics."""

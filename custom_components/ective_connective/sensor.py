@@ -164,7 +164,11 @@ SC_PRO_SENSORS: tuple[EctiveSensorEntityDescription, ...] = (
         name="Ladestatus",
         device_class=SensorDeviceClass.ENUM,
         options=list(CHARGING_MODES.values()),
-        value_fn=lambda live: getattr(live, "charging_status", None),
+        value_fn=lambda live: (
+            val
+            if (val := getattr(live, "charging_status", None)) in CHARGING_MODES.values()
+            else None
+        ),
     ),
 )
 
@@ -659,15 +663,17 @@ class EctiveUniversalSensor(CoordinatorEntity[EctiveCoordinator], SensorEntity):
     @property
     def native_value(self) -> Any:
         """Return the current sensor value."""
-        live = self.coordinator.data.live
-        if live is None:
+        if self.coordinator.data is None or self.coordinator.data.live is None:
             return None
-        return self.entity_description.value_fn(live)
+        return self.entity_description.value_fn(self.coordinator.data.live)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return extra state attributes."""
-        live = self.coordinator.data.live
-        if live is None or self.entity_description.extra_attrs_fn is None:
+        if (
+            self.coordinator.data is None
+            or self.coordinator.data.live is None
+            or self.entity_description.extra_attrs_fn is None
+        ):
             return None
-        return self.entity_description.extra_attrs_fn(live)
+        return self.entity_description.extra_attrs_fn(self.coordinator.data.live)
